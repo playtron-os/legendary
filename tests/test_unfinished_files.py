@@ -410,6 +410,38 @@ class UnfinishedFiles(unittest.TestCase):
         self.assertEqual(len(set(self.server.requested)), 4)
         self.assertEqual(recorded, ['3'])
 
+    def test_newer_version_after_an_update_without_notes(self):
+        first = self.make_manifest({'a': [(0, 0, MIB), (1, 0, MIB), (2, 0, MIB)], 'b': [(3, 0, MIB), (4, 0, MIB)]}, '1')
+        self.manifest = self.make_manifest({
+            'a': [(12, 0, MIB), (1, 0, MIB), (0, 0, MIB)], 'b': [(13, 0, MIB), (3, 0, MIB)]}, '3')
+        # a is what version 2 left: half a file without a resume file, or a whole one with an empty resume file
+        for written in (2, 3):
+            with self.subTest(written=written):
+                self.write(b''.join(self.data[6:6 + written]), 'a')
+                self.write(self.data[3] + self.data[4], 'b')
+                if written == 3:
+                    open(self.resume_file, 'w').close()
+
+                recorded, _ = self.command('1', old_manifest=first)
+
+                for name in ('a', 'b'):
+                    self.assertEqual(self.read(name), self.whole(name), name)
+                self.assertEqual(sorted(os.listdir(self.game)), ['a', 'b'])
+                # b still takes a chunk from the old version
+                self.assertEqual(len(self.server.requested), 4)
+                self.assertEqual(recorded, ['3'])
+
+    def test_interrupted_update_without_shared_chunks_keeps_its_chunks(self):
+        old = self.make_manifest({'a': [(20, 0, MIB)]}, '0')
+        self.manifest = self.make_manifest({'a': [(i, 0, MIB) for i in range(12)]})
+        self.write(self.data[20], 'a')
+        self.download(answers=7, old_manifest=old)
+
+        _, requests = self.download(old_manifest=old)
+
+        self.assertEqual(self.read('a'), self.whole('a'))
+        self.assertLess(len(requests), 12)
+
     def test_same_version_again_after_removing_it(self):
         files = {'a': [(i, 0, MIB) for i in range(6)], 'b': [(i, 0, MIB) for i in range(6, 16)]}
         old = self.make_manifest({name: [(20, 0, MIB)] for name in files}, '0')
@@ -516,7 +548,7 @@ class UnfinishedFiles(unittest.TestCase):
     def test_interrupted_rename_leaves_a_whole_file(self):
         """Stops the real writer right where it replaces the file"""
         old = self.make_update(True)
-        self.write(b'old', 'a')
+        self.write(self.data[0] + self.data[1], 'a')
         manager = DLManager(self.game, '', False, dict(), None, max_shared_memory=64 * MIB)
         manager.run_analysis(self.manifest, old)
         rename = next(task for task in manager.tasks if isinstance(task, FileTask) and task.old_file)

@@ -134,7 +134,7 @@ class DLManager(Process):
         finished = dict()
         written = defaultdict(set)
         version = None
-        is_complete = True
+        is_complete = False
         with open(self.resume_file, encoding='utf-8') as rf:
             for number, line in enumerate(rf):
                 key, _, value = line.strip().partition(':')
@@ -403,6 +403,16 @@ class DLManager(Process):
                 if self.is_new_version(manifest, old_manifest, filename):
                     mc.changed.remove(filename)
                     mc.unchanged.add(filename)
+                    continue
+
+                # Not the old version either, as when an update by an older version was interrupted while it wrote
+                # the file. Without a finished file there was no resume file that could tell.
+                old_size = old_manifest.file_manifest_list.get_file_by_path(filename).file_size
+                if os.path.getsize(os.path.join(self.dl_dir, filename)) != old_size:
+                    mc.changed.remove(filename)
+                    mc.added.add(filename)
+                    if filename + '.tmp' not in self.hash_map:
+                        old_temporary.append(filename + '.tmp')
 
         # Install tags are used for selective downloading, e.g. for language packs
         additional_deletion_tasks = [FileTask(filename, flags=TaskFlags.DELETE_FILE | TaskFlags.SILENT)
