@@ -1041,8 +1041,10 @@ class LegendaryCLI:
                                                           always_use_signed_urls=args.always_use_signed_urls)
 
         # game is either up-to-date or hasn't changed, so we have nothing to do
-        if not analysis.dl_size and not analysis.num_files_unfinished:
-            old_igame = self.core.get_installed_game(game.app_name)
+        old_igame = self.core.get_installed_game(game.app_name)
+        # an install that was interrupted at its very end has nothing left to do, but is not recorded yet
+        is_recorded = args.no_install or (old_igame and old_igame.version == igame.version)
+        if not analysis.work_left and is_recorded:
             logger.info('Download size is 0, the game is either already up to date or has not changed. Exiting...')
             if old_igame and args.repair_mode and os.path.exists(repair_file):
                 if old_igame.needs_verification:
@@ -1059,7 +1061,7 @@ class LegendaryCLI:
                 self.core.uninstall_tag(old_igame)
                 self.core.install_game(old_igame)
 
-            if old_igame.install_tags:
+            if old_igame and old_igame.install_tags:
                 self.core.lgd.config.set(game.app_name, 'install_tags', ','.join(old_igame.install_tags))
                 self.core.lgd.save_config()
 
