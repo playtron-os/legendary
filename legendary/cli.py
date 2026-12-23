@@ -1159,12 +1159,15 @@ class LegendaryCLI:
                            f'If it continues to fail please open an issue on GitHub.')
         else:
             end_t = time.time()
-            if not args.no_install:
+            if args.no_install:
+                dlm.remove_resume_file()
+            else:
                 # Allow setting savegame directory at install time so sync-saves will work immediately
                 if (game.supports_cloud_saves or game.supports_mac_cloud_saves) and args.save_path:
                     igame.save_path = args.save_path
 
                 postinstall = self.core.install_game(igame)
+                dlm.remove_resume_file()
                 if postinstall:
                     self._handle_postinstall(postinstall, igame, skip_prereqs=args.yes)
 
