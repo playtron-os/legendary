@@ -1041,7 +1041,7 @@ class LegendaryCLI:
                                                           always_use_signed_urls=args.always_use_signed_urls)
 
         # game is either up-to-date or hasn't changed, so we have nothing to do
-        if not analysis.dl_size:
+        if not analysis.dl_size and not analysis.num_files_unfinished:
             old_igame = self.core.get_installed_game(game.app_name)
             logger.info('Download size is 0, the game is either already up to date or has not changed. Exiting...')
             if old_igame and args.repair_mode and os.path.exists(repair_file):
@@ -1071,7 +1071,7 @@ class LegendaryCLI:
             exit(0)
 
         logger.info(f'Install size: {analysis.install_size / 1024 / 1024:.02f} MiB')
-        compression = (1 - (analysis.dl_size / analysis.uncompressed_dl_size)) * 100
+        compression = (1 - (analysis.dl_size / (analysis.uncompressed_dl_size or 1))) * 100
         logger.info(f'Download size: {analysis.dl_size / 1024 / 1024:.02f} MiB '
                     f'(Compression savings: {compression:.01f}%)')
         logger.info(f'Reusable size: {analysis.reuse_size / 1024 / 1024:.02f} MiB (chunks) / '
