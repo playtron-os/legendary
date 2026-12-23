@@ -158,6 +158,7 @@ class AnalysisResult:
     num_chunks_cache: int = 0
     num_files: int = 0
     num_files_unfinished: int = 0
+    work_left: bool = False
     removed: int = 0
     added: int = 0
     changed: int = 0

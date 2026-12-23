@@ -17,7 +17,9 @@ from logging.handlers import QueueListener
 from multiprocessing import Pipe, Queue
 from multiprocessing.shared_memory import SharedMemory
 from threading import Thread
+from unittest.mock import MagicMock
 
+from legendary import cli
 from legendary.downloader.mp.manager import DLManager
 from legendary.downloader.mp.workers import FileWorker
 from legendary.models.chunk import Chunk
@@ -93,9 +95,10 @@ class UnfinishedFiles(unittest.TestCase):
             'big.pak': [(0, MIB // 2, MIB // 2), *((i, 0, MIB) for i in range(1, 20)), (20, 0, MIB // 2)]
         })
 
-    def make_manifest(self, files):
+    def make_manifest(self, files, version='1'):
         manifest = Manifest()
         manifest.meta = ManifestMeta()
+        manifest.meta.build_version = version
         manifest.chunk_data_list = CDL()
         manifest.file_manifest_list = FML()
         manifest.custom_fields = CustomFields()
@@ -144,16 +147,26 @@ class UnfinishedFiles(unittest.TestCase):
         with open(self.path(name), 'rb') as f:
             return f.read()
 
-    def download(self, answers=None, old_manifest=None, exitcode=0):
+    def is_noted(self, name):
+        fm = self.manifest.file_manifest_list.get_file_by_path(name)
+        with open(self.resume_file) as f:
+            return f'{fm.sha_hash.hex()}:{name}\n' in f
+
+    def finished(self):
+        manager = self.make_manager()
+        manager.run_analysis(self.manifest)
+        return manager.read_resume_file()[0]
+
+    def make_manager(self):
+        return DLManager(self.game, f'http://127.0.0.1:{self.server.server_port}', False, dict(), None,
+                         resume_file=self.resume_file, max_workers=2, update_interval=0.1, max_shared_memory=64 * MIB)
+
+    def download(self, answers=None, old_manifest=None, exitcode=0, finished=()):
         """Downloads, and interrupts that once the server stops answering. Returns the analysis and the requests"""
         self.server.requested.clear()
         self.server.answers = answers
-        manager = DLManager(self.game, f'http://127.0.0.1:{self.server.server_port}', False, dict(), None,
-                            resume_file=self.resume_file, max_workers=2, update_interval=0.1,
-                            max_shared_memory=64 * MIB)
+        manager = self.make_manager()
         analysis = manager.run_analysis(self.manifest, old_manifest, read_files=True)
-        if not manager.tasks:
-            return analysis, set()
         manager.logging_queue = self.logging_queue
         manager.sign_pipe, _sign = Pipe()
         manager.ticket_pipe, _ticket = Pipe()
@@ -163,6 +176,8 @@ class UnfinishedFiles(unittest.TestCase):
             while len(self.server.requested) <= answers and time.time() < deadline:
                 time.sleep(0.05)
             time.sleep(1)
+            while time.time() < deadline and not all(map(self.is_noted, finished)):
+                time.sleep(0.05)
             # as Ctrl-C does it: every process gets the signal, the helpers of multiprocessing ignore it
             for pid in self.descendants(os.getpid()):
                 os.kill(pid, signal.SIGINT)
@@ -178,7 +193,7 @@ class UnfinishedFiles(unittest.TestCase):
     def test_interrupted_download_keeps_its_chunks(self):
         self.download(answers=12)
         self.assertLess(os.path.getsize(self.path()), len(self.whole()))
-        self.assertFalse(os.path.exists(self.resume_file))
+        self.assertEqual(self.finished(), {})
 
         analysis, requests = self.download()
 
@@ -229,6 +244,129 @@ class UnfinishedFiles(unittest.TestCase):
         self.write(self.whole()[:15 * MIB])
         manager = DLManager(self.game, '', False, dict(), None, max_shared_memory=64 * MIB)
         self.assertEqual(manager.run_analysis(self.manifest).disk_space_delta, 5 * MIB)
+
+    def command(self, recorded, old_manifest=None, exitcode=None):
+        """
+        Runs the install command, which knows the game by version `recorded` or not at all
+
+        With `exitcode` the downloader does not run but ends with that. Returns what was recorded, and the output.
+        """
+        app = cli.LegendaryCLI.__new__(cli.LegendaryCLI)
+        app.core = core = MagicMock()
+        app.logger = cli.logger
+        app.logging_queue = self.logging_queue
+        app._resolve_aliases = lambda name: name
+        game = core.get_game.return_value
+        game.is_dlc = game.supports_cloud_saves = game.supports_mac_cloud_saves = False
+        game.third_party_store = None
+        game.asset_infos = {'Windows': []}
+        igame = MagicMock(version=self.manifest.meta.build_version, install_tags=[])
+        core.is_installed.return_value = recorded is not None
+        core.get_installed_game.return_value = recorded and MagicMock(
+            version=recorded, platform='Windows', namespace=None, needs_verification=False, install_tags=[])
+        core.get_dlc_for_game.return_value = []
+        core.get_game_tip.return_value = core.install_game.return_value = None
+        core.lgd.config.getboolean.return_value = False
+        core.lgd.config.get.return_value = None
+        core.check_installation_conditions.return_value = MagicMock(warnings=set(), failures=set())
+
+        self.server.requested.clear()
+        self.server.answers = None
+        manager = self.make_manager()
+        analysis = manager.run_analysis(self.manifest, old_manifest, read_files=True)
+        if exitcode is not None:
+            manager = MagicMock(exitcode=exitcode)
+        core.prepare_download.return_value = manager, analysis, igame
+        args = MagicMock(app_name='game', platform='Windows', yes=True, repair_mode=False, no_install=False,
+                         install_tag=None, namespace=None, file_prefix=None, file_exclude_prefix=None,
+                         subparser_name='install', update_only=False, dlm_debug=False)
+        logging.disable(logging.NOTSET)
+        with self.assertLogs(cli.logger, logging.INFO) as logs:
+            try:
+                app.install_game(args)
+            except SystemExit as e:
+                self.assertEqual(e.code, 0)
+        logging.disable(logging.CRITICAL)
+        return [call.args[0].version for call in core.install_game.call_args_list], '\n'.join(logs.output)
+
+    def test_only_a_finished_download_is_recorded(self):
+        for exitcode in (1, -9):
+            recorded, output = self.command(None, exitcode=exitcode)
+            self.assertEqual(recorded, [])
+            self.assertNotIn('Finished installation process', output)
+            self.assertIn('Installation failed', output)
+
+        recorded, output = self.command(None)
+        self.assertEqual(recorded, ['1'])
+        self.assertIn('Finished installation process', output)
+        self.assertEqual(self.read(), self.whole())
+        self.assertFalse(os.path.exists(self.resume_file))
+
+    def test_install_interrupted_at_its_end_is_recorded(self):
+        # by a first install, and by an update
+        for before in (None, '0'):
+            with self.subTest(before=before):
+                self.write(self.whole())
+                self.note('big.pak')
+
+                recorded, output = self.command(before)
+
+                self.assertEqual(recorded, ['1'])
+                self.assertIn('Finished installation process', output)
+                self.assertEqual(self.server.requested, [])
+                self.assertFalse(os.path.exists(self.resume_file))
+
+    def test_nothing_to_do(self):
+        self.write(self.whole())
+        recorded, output = self.command('1', old_manifest=self.manifest)
+        self.assertEqual(recorded, [])
+        self.assertIn('already up to date', output)
+
+    def test_update_that_only_needs_old_chunks_goes_on(self):
+        old = self.make_manifest({'a': [(0, 0, MIB)], 'b': [(1, 0, MIB), (2, 0, MIB)]}, '0')
+        self.manifest = self.make_manifest({'a': [(3, 0, MIB)], 'b': [(2, 0, MIB), (1, 0, MIB)]})
+        self.write(self.whole('a'), 'a')
+        self.write(self.data[1] + self.data[2], 'b')
+        self.note('a')
+
+        recorded, output = self.command('0', old_manifest=old)
+
+        self.assertEqual(self.read('b'), self.whole('b'))
+        self.assertEqual(recorded, ['1'])
+        self.assertIn('Finished installation process', output)
+
+    def test_newer_version_after_an_interrupted_update(self):
+        z = [(i, 0, MIB) for i in range(10, 18)]
+        first = self.make_manifest({
+            'a': [(0, 0, MIB), (1, 0, MIB), (2, 0, MIB)], 'c': [(5, 0, MIB)], 'z': [(18, 0, MIB)]}, '1')
+        for name, numbers in (('a', (0, 1, 2)), ('c', (5,)), ('z', (18,))):
+            self.write(b''.join(self.data[i] for i in numbers), name)
+        # a has another order, c another content, and z is written over the old one
+        self.manifest = self.make_manifest({
+            'a': [(3, 0, MIB), (0, 0, MIB), (1, 0, MIB)], 'c': [(7, 0, MIB)], 'z': z}, '2')
+        self.download(answers=5, old_manifest=first, finished=('a', 'c'))
+        self.assertEqual(self.read('a'), self.whole('a'))
+        self.assertEqual(self.read('c'), self.whole('c'))
+        self.assertNotEqual(self.read('z')[:MIB], self.data[18])
+
+        self.manifest = self.make_manifest({
+            'a': [(1, 0, MIB), (4, 0, MIB), (2, 0, MIB)], 'c': [(5, 0, MIB)], 'z': [(18, 0, MIB), (19, 0, MIB)]}, '3')
+        recorded, _ = self.command('1', old_manifest=first)
+
+        for name in ('a', 'c', 'z'):
+            self.assertEqual(self.read(name), self.whole(name), name)
+        self.assertEqual(sorted(os.listdir(self.game)), ['a', 'c', 'z'])
+        self.assertEqual(recorded, ['3'])
+
+    def test_resume_file_of_several_versions(self):
+        with open(self.resume_file, 'w') as f:
+            f.write('version:2\nwriting:a\nhash2:a\nwriting:b\nversion:3\nwriting:a\nhash3:a\nwriting:c\n'
+                    'version:3\nwriting:c\nhash3:c\n')
+        manager = self.make_manager()
+        for version, finished, others in (('3', {'a': 'hash3', 'c': 'hash3'}, {'a', 'b'}),
+                                          ('2', {}, {'a', 'c'}), ('1', {}, {'a', 'b', 'c'})):
+            manager.version = version
+            self.assertEqual(manager.read_resume_file(), (finished, others))
 
     def make_update(self, shared):
         """An update of a from 2 to 4 MiB. Returns the old manifest"""
@@ -328,9 +466,7 @@ class UnfinishedFiles(unittest.TestCase):
         self.download(old_manifest=old, exitcode=1)
 
         self.assertEqual(self.read('a'), self.data[0] + self.data[1])
-        noted = open(self.resume_file).read() if os.path.exists(self.resume_file) else ''
-        self.assertNotIn(':a\n', noted)
-        self.assertNotIn(':b\n', noted)
+        self.assertEqual(self.finished(), {})
 
         os.remove(self.path('a.tmp'))
         self.download(old_manifest=old)

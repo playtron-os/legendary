@@ -14,7 +14,7 @@ from multiprocessing.connection import Connection
 from multiprocessing.shared_memory import SharedMemory
 from queue import Empty
 from sys import exit
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
 from time import sleep
 
 from legendary.downloader.mp.workers import DLWorker, FileWorker
@@ -75,6 +75,8 @@ class DLManager(Process):
         # Resume file stuff
         self.resume_file = resume_file
         self.last_check_update = time.time()
+        # version that is downloaded
+        self.version = ''
         self.hash_map = dict()
 
         # files that something could not be written to
@@ -96,6 +98,46 @@ class DLManager(Process):
         # chunks written since last report
         self.num_processed_since_last = 0
         self.num_tasks_processed_since_last = 0
+
+    def note_progress(self, key: str, value: str):
+        """
+        Add a line to the resume file. There are three kinds:
+
+        version:<version> is what is downloaded from here on
+        writing:<filename> comes before a file is changed
+        <hash>:<filename> comes once it is finished
+        """
+        if not self.resume_file:
+            return
+        try:
+            with self.resume_lock, open(self.resume_file, 'a', encoding='utf-8') as rf:
+                rf.write(f'{key}:{value}\n')
+        except OSError as e:
+            self.log.warning(f'Writing to resume file failed: {e!r}')
+
+    def read_resume_file(self) -> tuple[dict[str, str], set[str]]:
+        """
+        :return: Hashes of the files that are finished, and the files that were changed for other versions
+        """
+        finished = dict()
+        written = defaultdict(set)
+        version = None
+        with open(self.resume_file, encoding='utf-8') as rf:
+            for line in rf:
+                key, _, value = line.strip().partition(':')
+                if key == 'version':
+                    # what is finished for one version may have been changed for the next one
+                    if version not in (None, value):
+                        finished.clear()
+                    version = value
+                elif key == 'writing':
+                    written[value].add(version)
+                elif key:
+                    finished[value] = key
+
+        if version not in (None, self.version):
+            finished.clear()
+        return finished, {filename for filename, versions in written.items() if versions - {self.version}}
 
     def is_new_version(self, manifest: Manifest, old_manifest: Manifest, filename: str) -> bool:
         """
@@ -149,7 +191,6 @@ class DLManager(Process):
         :param mc: Comparison with the files that are going to be downloaded
         :return: What there is of each file, by filename
         """
-        names = {fm.filename for fm in manifest.file_manifest_list.elements}
         unfinished = dict()
         for filename in sorted(mc.added | mc.changed):
             fm = manifest.file_manifest_list.get_file_by_path(filename)
@@ -158,7 +199,7 @@ class DLManager(Process):
             temporary = filename in mc.changed or not os.path.exists(path)
             if temporary:
                 path += '.tmp'
-                if filename + '.tmp' in names:  # a file of the game
+                if filename + '.tmp' in self.hash_map:  # a file of the game
                     continue
             if not os.path.isfile(path) or not fm.chunk_parts:
                 continue
@@ -233,23 +274,27 @@ class DLManager(Process):
         mc = ManifestComparison.create(manifest, old_manifest)
         analysis_res.manifest_comparison = mc
 
+        self.version = f'{manifest.meta.build_version} {manifest.meta.build_id}'.strip()
+        self.hash_map = {fm.filename: fm.sha_hash.hex() for fm in manifest.file_manifest_list.elements}
+        old_temporary = []
+
         if resume and self.resume_file and os.path.exists(self.resume_file):
             self.log.info('Found previously interrupted download. Download will be resumed if possible.')
             try:
                 missing = 0
                 mismatch = 0
                 completed_files = set()
-                names = {fm.filename for fm in manifest.file_manifest_list.elements}
+                finished, others = self.read_resume_file()
 
-                for line in open(self.resume_file, encoding='utf-8').readlines():
-                    file_hash, _, filename = line.strip().partition(':')
+                for filename, file_hash in finished.items():
                     _p = os.path.join(self.dl_dir, filename)
                     if not os.path.exists(_p):
                         self.log.debug(f'File does not exist but is in resume file: "{_p}"')
                         missing += 1
-                    elif file_hash != manifest.file_manifest_list.get_file_by_path(filename).sha_hash.hex():
+                    elif file_hash != self.hash_map.get(filename):
                         mismatch += 1
-                    elif filename in mc.changed and filename + '.tmp' not in names and os.path.exists(_p + '.tmp'):
+                        others.add(filename)
+                    elif filename in mc.changed and filename + '.tmp' not in self.hash_map and os.path.exists(_p + '.tmp'):
                         # older versions noted an updated file before it replaced the old one
                         self.log.debug(f'File is in resume file but was not replaced yet: "{_p}"')
                     else:
@@ -265,10 +310,18 @@ class DLManager(Process):
                 mc.changed -= completed_files
                 mc.unchanged |= completed_files
                 self.log.info(f'Skipping {len(completed_files)} files based on resume data.')
+
+                # A download of another version wrote to these, so they are not what the old manifest says.
+                # As added files they only keep the chunks that are where the new version has them.
+                others = (others - completed_files) & (mc.changed | mc.unchanged)
+                mc.changed -= others
+                mc.unchanged -= others
+                mc.added |= others
+                old_temporary = [filename + '.tmp' for filename in others if filename + '.tmp' not in self.hash_map]
             except Exception as e:
                 self.log.warning(f'Reading resume file failed: {e!r}, continuing as normal...')
 
-        elif resume:
+        if resume:
             # Basic check if files exist locally, put all missing files into "added"
             # This allows new SDL tags to be installed without having to do a repair as well.
             missing_files = set()
@@ -286,18 +339,14 @@ class DLManager(Process):
             mc.changed -= missing_files
             mc.unchanged -= missing_files
 
-        if resume:
             for filename in list(mc.changed):
-                if not os.path.exists(os.path.join(self.dl_dir, filename)):
-                    # older versions could be interrupted between removing the old file and renaming the new one
-                    mc.changed.remove(filename)
-                    mc.added.add(filename)
-                elif self.is_new_version(manifest, old_manifest, filename):
+                if self.is_new_version(manifest, old_manifest, filename):
                     mc.changed.remove(filename)
                     mc.unchanged.add(filename)
 
         # Install tags are used for selective downloading, e.g. for language packs
-        additional_deletion_tasks = []
+        additional_deletion_tasks = [FileTask(filename, flags=TaskFlags.DELETE_FILE | TaskFlags.SILENT)
+                                     for filename in old_temporary]
         if file_install_tag is not None:
             if isinstance(file_install_tag, str):
                 file_install_tag = [file_install_tag]
@@ -375,8 +424,6 @@ class DLManager(Process):
         # Create reference count for chunks and calculate additional/temporary disk size required for install
         current_tmp_size = 0
         for fm in fmlist:
-            self.hash_map[fm.filename] = fm.sha_hash.hex()
-
             # chunks of unchanged files are not downloaded so we can skip them
             if fm.filename in mc.unchanged:
                 analysis_res.unchanged += fm.file_size
@@ -624,6 +671,10 @@ class DLManager(Process):
             self.tasks.append(FileTask(fname, flags=TaskFlags.DELETE_FILE))
         self.tasks.extend(additional_deletion_tasks)
 
+        # files that are not wanted may be gone already
+        analysis_res.work_left = any(not (isinstance(task, FileTask) and task.flags & TaskFlags.SILENT)
+                                     for task in self.tasks)
+
         analysis_res.num_chunks_cache = len(dl_cache_guids)
         self.chunk_data_list = manifest.chunk_data_list
         self.analysis = analysis_res
@@ -729,12 +780,20 @@ class DLManager(Process):
 
     def dl_results_handler(self, task_cond: Condition):
         in_buffer = dict()
+        if not self.tasks:
+            return
 
         task = self.tasks.popleft()
         current_file = ''
 
         while task and self.running:
             if isinstance(task, FileTask):  # this wasn't necessarily a good idea...
+                if task.flags & (TaskFlags.OPEN_FILE | TaskFlags.CREATE_EMPTY_FILE | TaskFlags.DELETE_FILE):
+                    filename = task.filename
+                    if filename not in self.hash_map:
+                        filename = filename.removesuffix('.tmp')
+                    self.note_progress('writing', filename)
+
                 try:
                     self.writer_queue.put(WriterTask(**task.__dict__), timeout=1.0)
                     if task.flags & TaskFlags.OPEN_FILE:
@@ -823,11 +882,9 @@ class DLManager(Process):
                 # a temporary file is not in the manifest and only counts once it was renamed
                 finished = (res.flags & TaskFlags.CLOSE_FILE and res.filename in self.hash_map
                             or res.flags & TaskFlags.RENAME_FILE)
-                if finished and self.resume_file and res.filename not in self.failed_files:
-                    file_hash = self.hash_map[res.filename]
+                if finished and res.filename not in self.failed_files:
                     # write last completed file to super simple resume file
-                    with open(self.resume_file, 'a', encoding='utf-8') as rf:
-                        rf.write(f'{file_hash}:{res.filename}\n')
+                    self.note_progress(self.hash_map[res.filename], res.filename)
 
                 if not res.success:
                     # todo make this kill the installation process or at least skip the file and mark it as failed
@@ -958,6 +1015,8 @@ class DLManager(Process):
         num_dl_tasks = len(self.chunks_to_dl)
         num_tasks = len(self.tasks)
         num_shared_memory_segments = len(self.sms)
+        self.resume_lock = Lock()
+        self.note_progress('version', self.version)
         self.log.debug(f'Chunks to download: {num_dl_tasks}, File tasks: {num_tasks}, Chunk tasks: {num_chunk_tasks}')
 
         # active downloader tasks
@@ -1010,7 +1069,7 @@ class DLManager(Process):
             self.bytes_decompressed_since_last = self.num_tasks_processed_since_last = 0
             last_update = time.time()
 
-            perc = (processed_chunks / num_chunk_tasks) * 100
+            perc = (processed_chunks / num_chunk_tasks) * 100 if num_chunk_tasks else 100.0
             runtime = time.time() - s_time
             total_avail = len(self.sms)
             total_used = (num_shared_memory_segments - total_avail) * (self.analysis.biggest_chunk / 1024 / 1024)
