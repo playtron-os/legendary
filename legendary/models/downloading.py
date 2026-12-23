@@ -53,6 +53,8 @@ class ChunkTask:
     cleanup: bool = False
     # Path to the file the chunk is read from (if not from memory)
     chunk_file: Optional[str] = None
+    # Where the chunk goes in a file that is continued, None to append it
+    file_offset: Optional[int] = None
 
 
 class TaskFlags(Flag):
@@ -65,6 +67,8 @@ class TaskFlags(Flag):
     RELEASE_MEMORY = auto()
     MAKE_EXECUTABLE = auto()
     SILENT = auto()
+    # With OPEN_FILE: keep what the file has, its other chunks are written over it
+    CONTINUE_FILE = auto()
 
 
 @dataclass
@@ -96,6 +100,9 @@ class WriterTask:
     # File to read old chunk from, disk chunk cache or old game file
     old_file: Optional[str] = None
     cache_file: Optional[str] = None
+
+    # Where to write in a file that is continued, None to append
+    file_offset: Optional[int] = None
 
 
 @dataclass
@@ -137,6 +144,7 @@ class AnalysisResult:
     num_chunks: int = 0
     num_chunks_cache: int = 0
     num_files: int = 0
+    num_files_unfinished: int = 0
     removed: int = 0
     added: int = 0
     changed: int = 0

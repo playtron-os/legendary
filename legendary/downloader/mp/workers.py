@@ -203,7 +203,7 @@ class FileWorker(Process):
                         logger.warning(f'Opening new file {j.filename} without closing previous! {last_filename}')
                         current_file.close()
 
-                    current_file = open(full_path, 'wb')
+                    current_file = open(full_path, 'r+b' if j.flags & TaskFlags.CONTINUE_FILE else 'wb')
                     last_filename = j.filename
 
                     self.o_q.put(WriterTaskResult(success=True, **j.__dict__))
@@ -270,6 +270,9 @@ class FileWorker(Process):
                     continue
 
                 try:
+                    if j.file_offset is not None:
+                        current_file.seek(j.file_offset)
+
                     if j.shared_memory:
                         shm_offset = j.shared_memory.offset + j.chunk_offset
                         shm_end = shm_offset + j.chunk_size
