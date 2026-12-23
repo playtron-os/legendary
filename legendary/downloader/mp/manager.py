@@ -115,16 +115,31 @@ class DLManager(Process):
         except OSError as e:
             self.log.warning(f'Writing to resume file failed: {e!r}')
 
-    def read_resume_file(self) -> tuple[dict[str, str], set[str]]:
+    def remove_resume_file(self):
+        """To be called once the installation is recorded, until then it tells which files were changed"""
+        if not self.resume_file:
+            return
+        try:
+            os.remove(self.resume_file)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.log.warning(f'Failed to remove resume file: {e!r}')
+
+    def read_resume_file(self) -> tuple[dict[str, str], set[str], bool]:
         """
-        :return: Hashes of the files that are finished, and the files that were changed for other versions
+        :return: Hashes of the files that are finished, the files that were changed for other versions, and
+            whether that is all of them. Older versions of Legendary only noted the finished ones.
         """
         finished = dict()
         written = defaultdict(set)
         version = None
+        is_complete = True
         with open(self.resume_file, encoding='utf-8') as rf:
-            for line in rf:
+            for number, line in enumerate(rf):
                 key, _, value = line.strip().partition(':')
+                if number == 0:
+                    is_complete = key == 'version'
                 if key == 'version':
                     # what is finished for one version may have been changed for the next one
                     if version not in (None, value):
@@ -132,12 +147,47 @@ class DLManager(Process):
                     version = value
                 elif key == 'writing':
                     written[value].add(version)
+                    finished.pop(value, None)
                 elif key:
                     finished[value] = key
 
         if version not in (None, self.version):
             finished.clear()
-        return finished, {filename for filename, versions in written.items() if versions - {self.version}}
+        others = {filename for filename, versions in written.items() if versions - {self.version}}
+        return finished, others, is_complete
+
+    def find_unknown_files(self, manifest: Manifest, old_manifest: Manifest, filenames: set[str]) -> set[str]:
+        """
+        :return: Those of the files on disk that are neither what the old nor what the new manifest says
+        """
+        to_check = dict()
+        unknown = set()
+        for filename in filenames:
+            path = os.path.join(self.dl_dir, filename)
+            if not os.path.exists(path):
+                continue
+            size = os.path.getsize(path)
+            versions = [m.file_manifest_list.get_file_by_path(filename) for m in (manifest, old_manifest)]
+            if hashes := {fm.sha_hash for fm in versions if fm.file_size == size}:
+                to_check[filename] = path, size, hashes
+            else:
+                unknown.add(filename)
+
+        total = sum(size for _, size, _ in to_check.values())
+        checked = 0
+        for filename, (path, size, hashes) in sorted(to_check.items()):
+            file_hash = sha1()
+            try:
+                with open(path, 'rb') as f:
+                    while data := f.read(1024 * 1024):
+                        file_hash.update(data)
+                        self.log_check_progress(checked + f.tell(), total)
+            except OSError as e:
+                self.log.warning(f'Checking "{path}" failed: {e!r}')
+            if file_hash.digest() not in hashes:
+                unknown.add(filename)
+            checked += size
+        return unknown
 
     def is_new_version(self, manifest: Manifest, old_manifest: Manifest, filename: str) -> bool:
         """
@@ -284,7 +334,8 @@ class DLManager(Process):
                 missing = 0
                 mismatch = 0
                 completed_files = set()
-                finished, others = self.read_resume_file()
+                finished, others, is_complete = self.read_resume_file()
+                sizes = {fm.filename: fm.file_size for fm in manifest.file_manifest_list.elements}
 
                 for filename, file_hash in finished.items():
                     _p = os.path.join(self.dl_dir, filename)
@@ -297,6 +348,10 @@ class DLManager(Process):
                     elif filename in mc.changed and filename + '.tmp' not in self.hash_map and os.path.exists(_p + '.tmp'):
                         # older versions noted an updated file before it replaced the old one
                         self.log.debug(f'File is in resume file but was not replaced yet: "{_p}"')
+                    elif os.path.getsize(_p) != sizes[filename]:
+                        # older versions did not note that a finished file is written again
+                        mismatch += 1
+                        others.add(filename)
                     else:
                         completed_files.add(filename)
 
@@ -310,6 +365,11 @@ class DLManager(Process):
                 mc.changed -= completed_files
                 mc.unchanged |= completed_files
                 self.log.info(f'Skipping {len(completed_files)} files based on resume data.')
+
+                if not is_complete and old_manifest:
+                    self.log.info('The download was started by an older version of Legendary, checking all files...')
+                    others |= self.find_unknown_files(manifest, old_manifest,
+                                                      (mc.changed | mc.unchanged) - completed_files)
 
                 # A download of another version wrote to these, so they are not what the old manifest says.
                 # As added files they only keep the chunks that are where the new version has them.
@@ -792,7 +852,9 @@ class DLManager(Process):
                     filename = task.filename
                     if filename not in self.hash_map:
                         filename = filename.removesuffix('.tmp')
-                    self.note_progress('writing', filename)
+                    # deleting a temporary file that is left over does not change the file it was for
+                    if filename == task.filename or not task.flags & TaskFlags.DELETE_FILE:
+                        self.note_progress('writing', filename)
 
                 try:
                     self.writer_queue.put(WriterTask(**task.__dict__), timeout=1.0)
@@ -1132,15 +1194,9 @@ class DLManager(Process):
             if t.is_alive():
                 self.log.warning(f'Thread did not terminate! {repr(t)}')
 
-        # clean up resume file
         if self.failed_files:
             self.log.error(f'{len(self.failed_files)} file(s) could not be written. '
                            f'Run the same command again to download what is missing.')
-        elif self.resume_file:
-            try:
-                os.remove(self.resume_file)
-            except OSError as e:
-                self.log.warning(f'Failed to remove resume file: {e!r}')
 
         # close up shared memory
         self.shared_memory.close()

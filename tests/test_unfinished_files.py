@@ -245,11 +245,12 @@ class UnfinishedFiles(unittest.TestCase):
         manager = DLManager(self.game, '', False, dict(), None, max_shared_memory=64 * MIB)
         self.assertEqual(manager.run_analysis(self.manifest).disk_space_delta, 5 * MIB)
 
-    def command(self, recorded, old_manifest=None, exitcode=None):
+    def command(self, recorded, old_manifest=None, exitcode=None, error=None):
         """
         Runs the install command, which knows the game by version `recorded` or not at all
 
-        With `exitcode` the downloader does not run but ends with that. Returns what was recorded, and the output.
+        With `exitcode` the downloader does not run but ends with that, and with `error` the game can not be
+        recorded. Returns what was recorded, and the output.
         """
         app = cli.LegendaryCLI.__new__(cli.LegendaryCLI)
         app.core = core = MagicMock()
@@ -266,6 +267,7 @@ class UnfinishedFiles(unittest.TestCase):
             version=recorded, platform='Windows', namespace=None, needs_verification=False, install_tags=[])
         core.get_dlc_for_game.return_value = []
         core.get_game_tip.return_value = core.install_game.return_value = None
+        core.install_game.side_effect = error
         core.lgd.config.getboolean.return_value = False
         core.lgd.config.get.return_value = None
         core.check_installation_conditions.return_value = MagicMock(warnings=set(), failures=set())
@@ -286,6 +288,8 @@ class UnfinishedFiles(unittest.TestCase):
                 app.install_game(args)
             except SystemExit as e:
                 self.assertEqual(e.code, 0)
+            except OSError as e:
+                self.assertIs(e, error)
         logging.disable(logging.CRITICAL)
         return [call.args[0].version for call in core.install_game.call_args_list], '\n'.join(logs.output)
 
@@ -358,15 +362,92 @@ class UnfinishedFiles(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.game)), ['a', 'c', 'z'])
         self.assertEqual(recorded, ['3'])
 
+    def test_newer_version_after_an_update_that_was_not_recorded(self):
+        # the shared chunk is somewhere else in each version
+        def files(first, names=('a', 'b', 'c')):
+            return {name: [(first + i, 0, MIB), (i, 0, MIB)] for i, name in enumerate(names)}
+
+        first = self.make_manifest({name: parts[::-1] for name, parts in files(3).items()}, '1')
+        self.manifest = first
+        for name in 'abc':
+            self.write(self.whole(name), name)
+        self.manifest = self.make_manifest(files(6), '2')
+        self.command('1', old_manifest=first, error=OSError('No space left on device'))
+        for name in 'abc':
+            self.assertEqual(self.read(name), self.whole(name))
+
+        self.manifest = self.make_manifest({name: [(12, 0, MIB), *parts] for name, parts in files(9).items()}, '3')
+        recorded, _ = self.command('1', old_manifest=first)
+
+        for name in 'abc':
+            self.assertEqual(self.read(name), self.whole(name), name)
+        self.assertEqual(recorded, ['3'])
+        self.assertFalse(os.path.exists(self.resume_file))
+
+    def test_newer_version_after_an_update_by_an_older_legendary(self):
+        # which notes nothing but the files that are finished
+        first = self.make_manifest({
+            'same': [(0, 0, MIB)], 'noted': [(1, 0, MIB)], 'replaced': [(2, 0, MIB), (3, 0, MIB)],
+            'back': [(4, 0, MIB)], 'old': [(5, 0, MIB), (6, 0, MIB)]}, '1')
+        self.manifest = first
+        for name in ('same', 'old'):
+            self.write(self.whole(name), name)
+        self.manifest = self.make_manifest({
+            'same': [(0, 0, MIB)], 'noted': [(7, 0, MIB)], 'replaced': [(8, 0, MIB), (2, 0, MIB)],
+            'back': [(9, 0, MIB)], 'old': [(10, 0, MIB), (5, 0, MIB)]}, '2')
+        for name in ('noted', 'replaced', 'back'):
+            self.write(self.whole(name), name)
+        self.note('noted')
+
+        self.manifest = self.make_manifest({
+            'same': [(0, 0, MIB)], 'noted': [(7, 0, MIB)], 'replaced': [(3, 0, MIB), (2, 0, MIB), (11, 0, MIB)],
+            'back': [(4, 0, MIB)], 'old': [(12, 0, MIB), (5, 0, MIB)]}, '3')
+        recorded, _ = self.command('1', old_manifest=first)
+
+        for name in ('same', 'noted', 'replaced', 'back', 'old'):
+            self.assertEqual(self.read(name), self.whole(name), name)
+        # what is right is not downloaded again, and the old version is still read from where it is
+        self.assertEqual(len(set(self.server.requested)), 4)
+        self.assertEqual(recorded, ['3'])
+
+    def test_same_version_again_after_removing_it(self):
+        files = {'a': [(i, 0, MIB) for i in range(6)], 'b': [(i, 0, MIB) for i in range(6, 16)]}
+        old = self.make_manifest({name: [(20, 0, MIB)] for name in files}, '0')
+        self.manifest = self.make_manifest(files, '1')
+        for before in ('install', 'update', 'older legendary'):
+            with self.subTest(before=before):
+                if before == 'update':
+                    for name in files:
+                        self.write(self.data[20], name)
+                self.download(answers=9, old_manifest=old if before == 'update' else None, finished=('a',))
+                if before == 'older legendary':
+                    self.note('a')
+                for name in os.listdir(self.game):
+                    os.remove(self.path(name))
+
+                if before == 'older legendary':
+                    self.write(self.whole('a')[:2 * MIB], 'a')
+                else:
+                    self.download(answers=3)
+                self.assertLess(os.path.getsize(self.path('a')), 6 * MIB)
+                recorded, _ = self.command(None)
+
+                for name in files:
+                    self.assertEqual(self.read(name), self.whole(name), name)
+                    os.remove(self.path(name))
+                self.assertEqual(recorded, ['1'])
+
     def test_resume_file_of_several_versions(self):
-        with open(self.resume_file, 'w') as f:
-            f.write('version:2\nwriting:a\nhash2:a\nwriting:b\nversion:3\nwriting:a\nhash3:a\nwriting:c\n'
-                    'version:3\nwriting:c\nhash3:c\n')
+        text = ('version:2\nwriting:a\nhash2:a\nwriting:b\nversion:3\nwriting:a\nhash3:a\nwriting:c\n'
+                'version:3\nwriting:c\nhash3:c\nhash3:d\nwriting:d\n')
         manager = self.make_manager()
-        for version, finished, others in (('3', {'a': 'hash3', 'c': 'hash3'}, {'a', 'b'}),
-                                          ('2', {}, {'a', 'c'}), ('1', {}, {'a', 'b', 'c'})):
-            manager.version = version
-            self.assertEqual(manager.read_resume_file(), (finished, others))
+        for start in ('', 'hash1:e\n'):
+            with open(self.resume_file, 'w') as f:
+                f.write(start + text)
+            for version, finished, others in (('3', {'a': 'hash3', 'c': 'hash3'}, {'a', 'b'}),
+                                              ('2', {}, {'a', 'c', 'd'}), ('1', {}, {'a', 'b', 'c', 'd'})):
+                manager.version = version
+                self.assertEqual(manager.read_resume_file(), (finished, others, not start))
 
     def make_update(self, shared):
         """An update of a from 2 to 4 MiB. Returns the old manifest"""
