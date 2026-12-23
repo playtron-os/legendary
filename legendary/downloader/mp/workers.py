@@ -170,6 +170,8 @@ class FileWorker(Process):
 
         last_filename = ''
         current_file = None
+        # files that something could not be written to
+        broken = set()
 
         while True:
             try:
@@ -203,6 +205,7 @@ class FileWorker(Process):
                         logger.warning(f'Opening new file {j.filename} without closing previous! {last_filename}')
                         current_file.close()
 
+                    broken.discard(j.filename)
                     current_file = open(full_path, 'r+b' if j.flags & TaskFlags.CONTINUE_FILE else 'wb')
                     last_filename = j.filename
 
@@ -222,18 +225,18 @@ class FileWorker(Process):
                         logger.warning('Trying to rename file without closing first!')
                         current_file.close()
                         current_file = None
-                    if j.flags & TaskFlags.DELETE_FILE:
-                        try:
-                            os.remove(full_path)
-                        except OSError as e:
-                            logger.error(f'Removing file failed: {e!r}')
-                            self.o_q.put(WriterTaskResult(success=False, **j.__dict__))
-                            continue
+                    if j.old_file in broken:
+                        logger.error(f'Not replacing {j.filename}, its new version could not be written.')
+                        broken.add(j.filename)
+                        self.o_q.put(WriterTaskResult(success=False, **j.__dict__))
+                        continue
 
                     try:
-                        os.rename(os.path.join(self.base_path, j.old_file), full_path)
+                        # in one step, so that an interruption leaves either the old or the new version
+                        os.replace(os.path.join(self.base_path, j.old_file), full_path)
                     except OSError as e:
                         logger.error(f'Renaming file failed: {e!r}')
+                        broken.add(j.filename)
                         self.o_q.put(WriterTaskResult(success=False, **j.__dict__))
                         continue
 
@@ -283,17 +286,21 @@ class FileWorker(Process):
                                 f.seek(j.chunk_offset)
                             current_file.write(f.read(j.chunk_size))
                     elif j.old_file:
+                        if j.old_file in broken:
+                            raise ValueError(f'{j.old_file} could not be written')
                         with open(os.path.join(self.base_path, j.old_file), 'rb') as f:
                             if j.chunk_offset:
                                 f.seek(j.chunk_offset)
                             current_file.write(f.read(j.chunk_size))
                 except Exception as e:
                     logger.warning(f'Something in writing a file failed: {e!r}')
+                    broken.add(j.filename)
                     self.o_q.put(WriterTaskResult(success=False, size=j.chunk_size, **j.__dict__))
                 else:
                     self.o_q.put(WriterTaskResult(success=True, size=j.chunk_size, **j.__dict__))
             except Exception as e:
                 logger.warning(f'Job {j.filename} failed with: {e!r}, fetching next one...')
+                broken.add(j.filename)
                 self.o_q.put(WriterTaskResult(success=False, **j.__dict__))
 
                 try:

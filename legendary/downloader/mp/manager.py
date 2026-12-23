@@ -74,7 +74,11 @@ class DLManager(Process):
 
         # Resume file stuff
         self.resume_file = resume_file
+        self.last_check_update = time.time()
         self.hash_map = dict()
+
+        # files that something could not be written to
+        self.failed_files = set()
 
         # cross-thread runtime information
         self.running = True
@@ -93,7 +97,48 @@ class DLManager(Process):
         self.num_processed_since_last = 0
         self.num_tasks_processed_since_last = 0
 
-    def check_unfinished_files(self, manifest: Manifest, mc: ManifestComparison) -> dict[str, set[int]]:
+    def is_new_version(self, manifest: Manifest, old_manifest: Manifest, filename: str) -> bool:
+        """
+        Check whether an interrupted update had replaced a file but could not note that any more
+
+        Its chunks must not be read from the places they had in the old version then.
+        """
+        fm = manifest.file_manifest_list.get_file_by_path(filename)
+        path = os.path.join(self.dl_dir, filename)
+        if os.path.getsize(path) != fm.file_size:
+            return False
+
+        old_chunks = {cp.guid_num for cp in old_manifest.file_manifest_list.get_file_by_path(filename).chunk_parts}
+        try:
+            with open(path, 'rb') as f:
+                # nearly always the first chunk that is new tells that this is the old version
+                offset = 0
+                for cp in fm.chunk_parts:
+                    chunk = manifest.chunk_data_list.get_chunk_by_guid_num(cp.guid_num)
+                    if cp.guid_num not in old_chunks and cp.size == chunk.window_size:
+                        f.seek(offset)
+                        if sha1(f.read(cp.size)).digest() != chunk.sha_hash:
+                            return False
+                        break
+                    offset += cp.size
+
+                f.seek(0)
+                file_hash = sha1()
+                while data := f.read(1024 * 1024):
+                    file_hash.update(data)
+                    self.log_check_progress(f.tell(), fm.file_size)
+                return file_hash.digest() == fm.sha_hash
+        except OSError as e:
+            self.log.warning(f'Checking "{path}" failed: {e!r}')
+            return False
+
+    def log_check_progress(self, done: int, total: int):
+        if (now := time.time()) - self.last_check_update >= self.update_interval:
+            self.last_check_update = now
+            self.log.info(f'Verification progress: {done / 1024 / 1024:.0f}/{total / 1024 / 1024:.0f} '
+                          f'MiB of unfinished files ({done / total * 100:.01f}%)')
+
+    def check_unfinished_files(self, manifest: Manifest, mc: ManifestComparison) -> dict[str, UnfinishedFile]:
         """
         Find the chunks that files which are not finished already have on disk
 
@@ -102,57 +147,58 @@ class DLManager(Process):
 
         :param manifest: Manifest to install
         :param mc: Comparison with the files that are going to be downloaded
-        :return: Indices of the chunk parts that are good, by filename
+        :return: What there is of each file, by filename
         """
-        found = []
+        names = {fm.filename for fm in manifest.file_manifest_list.elements}
+        unfinished = dict()
         for filename in sorted(mc.added | mc.changed):
             fm = manifest.file_manifest_list.get_file_by_path(filename)
+            path = os.path.join(self.dl_dir, filename)
             # the new version of a file that is patched is next to the old one until it is finished
-            path = os.path.join(self.dl_dir, filename + '.tmp' if filename in mc.changed else filename)
-            if not os.path.isfile(path) or not 0 < os.path.getsize(path) <= fm.file_size:
+            temporary = filename in mc.changed or not os.path.exists(path)
+            if temporary:
+                path += '.tmp'
+                if filename + '.tmp' in names:  # a file of the game
+                    continue
+            if not os.path.isfile(path) or not fm.chunk_parts:
                 continue
 
-            found.append((fm, path, os.path.getsize(path)))
+            size = os.path.getsize(path)
+            if temporary or 0 < size <= fm.file_size:
+                unfinished[filename] = UnfinishedFile(path=path, size=size, temporary=temporary)
 
-        total = sum(size for _, _, size in found)
+        to_check = {name: file for name, file in unfinished.items()
+                    if file.size <= manifest.file_manifest_list.get_file_by_path(name).file_size}
+        total = sum(file.size for file in to_check.values())
         checked = 0
-        last_update = time.time()
-        unfinished = dict()
 
-        for fm, path, size in found:
-            good = set()
+        for filename, file in to_check.items():
+            fm = manifest.file_manifest_list.get_file_by_path(filename)
             offset = 0
             try:
-                with open(path, 'rb') as f:
+                with open(file.path, 'rb') as f:
                     for index, cp in enumerate(fm.chunk_parts):
                         chunk = manifest.chunk_data_list.get_chunk_by_guid_num(cp.guid_num)
-                        if offset + cp.size > size:
+                        if offset + cp.size > file.size:
                             break
                         if cp.size == chunk.window_size:
                             f.seek(offset)
                             if sha1(f.read(cp.size)).digest() == chunk.sha_hash:
-                                good.add(index)
+                                file.good.add(index)
                         offset += cp.size
-
-                        if (now := time.time()) - last_update >= self.update_interval:
-                            last_update = now
-                            done = checked + offset
-                            self.log.info(f'Verification progress: {done / 1024 / 1024:.0f}/{total / 1024 / 1024:.0f} '
-                                          f'MiB of unfinished files ({done / total * 100:.01f}%)')
+                        self.log_check_progress(checked + offset, total)
             except OSError as e:
-                self.log.warning(f'Checking unfinished file "{path}" failed: {e!r}, it will be redownloaded.')
-                good.clear()
+                self.log.warning(f'Checking unfinished file "{file.path}" failed: {e!r}, it will be redownloaded.')
+                file.good.clear()
 
-            checked += size
+            checked += file.size
             # a file with nothing left to write would have no tasks and never count as finished
-            if len(good) == len(fm.chunk_parts):
-                good.remove(len(fm.chunk_parts) - 1)
-            if good:
-                unfinished[fm.filename] = good
+            if len(file.good) == len(fm.chunk_parts):
+                file.good.remove(len(fm.chunk_parts) - 1)
 
-        if unfinished:
-            self.log.info(f'Keeping {sum(len(good) for good in unfinished.values())} chunks '
-                          f'of {len(unfinished)} unfinished file(s).')
+        if kept := [file for file in unfinished.values() if file.good]:
+            self.log.info(f'Keeping {sum(len(file.good) for file in kept)} chunks '
+                          f'of {len(kept)} unfinished file(s).')
         return unfinished
 
     def run_analysis(self, manifest: Manifest, old_manifest: Manifest = None,
@@ -193,6 +239,7 @@ class DLManager(Process):
                 missing = 0
                 mismatch = 0
                 completed_files = set()
+                names = {fm.filename for fm in manifest.file_manifest_list.elements}
 
                 for line in open(self.resume_file, encoding='utf-8').readlines():
                     file_hash, _, filename = line.strip().partition(':')
@@ -202,6 +249,9 @@ class DLManager(Process):
                         missing += 1
                     elif file_hash != manifest.file_manifest_list.get_file_by_path(filename).sha_hash.hex():
                         mismatch += 1
+                    elif filename in mc.changed and filename + '.tmp' not in names and os.path.exists(_p + '.tmp'):
+                        # older versions noted an updated file before it replaced the old one
+                        self.log.debug(f'File is in resume file but was not replaced yet: "{_p}"')
                     else:
                         completed_files.add(filename)
 
@@ -235,6 +285,16 @@ class DLManager(Process):
             mc.added |= missing_files
             mc.changed -= missing_files
             mc.unchanged -= missing_files
+
+        if resume:
+            for filename in list(mc.changed):
+                if not os.path.exists(os.path.join(self.dl_dir, filename)):
+                    # older versions could be interrupted between removing the old file and renaming the new one
+                    mc.changed.remove(filename)
+                    mc.added.add(filename)
+                elif self.is_new_version(manifest, old_manifest, filename):
+                    mc.changed.remove(filename)
+                    mc.unchanged.add(filename)
 
         # Install tags are used for selective downloading, e.g. for language packs
         additional_deletion_tasks = []
@@ -304,7 +364,8 @@ class DLManager(Process):
 
         # find the chunks that an interrupted download left in files it had not finished
         unfinished = self.check_unfinished_files(manifest, mc) if resume else dict()
-        analysis_res.num_files_unfinished = len(unfinished)
+        kept_chunks = {filename: file.good for filename, file in unfinished.items() if file.good}
+        analysis_res.num_files_unfinished = len(kept_chunks)
 
         # count references to chunks for determining runtime cache size later
         references = Counter()
@@ -321,10 +382,14 @@ class DLManager(Process):
                 analysis_res.unchanged += fm.file_size
                 continue
 
-            kept = unfinished.get(fm.filename, ())
+            kept = kept_chunks.get(fm.filename, ())
             for index, cp in enumerate(fm.chunk_parts):
                 if index not in kept:
                     references[cp.guid_num] += 1
+
+            # what is there of the file already is written over or emptied first
+            if fm.filename in unfinished:
+                current_tmp_size -= min(unfinished[fm.filename].size, fm.file_size)
 
             if fm.filename in mc.added:
                 # if the file was added, it just adds to the delta
@@ -392,7 +457,7 @@ class DLManager(Process):
                     existing_chunks[cp.guid_num].append((off, cp.offset, cp.offset + cp.size))
                     off += cp.size
 
-                kept = unfinished.get(changed, ())
+                kept = kept_chunks.get(changed, ())
                 for index, cp in enumerate(new_file.chunk_parts):
                     if index in kept:
                         continue
@@ -417,7 +482,7 @@ class DLManager(Process):
 
                 cur_file_cps = dict()
                 cur_file_offset = 0
-                kept = unfinished.get(cur_file.filename, ())
+                kept = kept_chunks.get(cur_file.filename, ())
                 for index, cp in enumerate(cur_file.chunk_parts):
                     key = (cp.guid_num, cp.offset, cp.size)
                     for wr_file_name, wr_file_offset, wr_cp_offset, wr_cp_end_offset in cur_written_cps[cp.guid_num]:
@@ -457,7 +522,7 @@ class DLManager(Process):
 
             existing_chunks = re_usable.get(current_file.filename, None)
             written_chunks = reusable_written.get(current_file.filename, None)
-            kept = unfinished.get(current_file.filename, ())
+            kept = kept_chunks.get(current_file.filename, ())
             chunk_tasks = []
             reused = 0
             file_offset = 0
@@ -506,15 +571,16 @@ class DLManager(Process):
             if kept:
                 open_flags |= TaskFlags.CONTINUE_FILE
 
-            if reused or (kept and current_file.filename in mc.changed):
+            file = unfinished.get(current_file.filename)
+            if reused or (file and file.temporary):
                 self.log.debug(f' + Reusing {reused} chunks from: {current_file.filename}')
                 # open temporary file that will contain download + old file contents
                 self.tasks.append(FileTask(current_file.filename + u'.tmp', flags=open_flags))
                 self.tasks.extend(chunk_tasks)
                 self.tasks.append(FileTask(current_file.filename + u'.tmp', flags=TaskFlags.CLOSE_FILE))
-                # delete old file and rename temporary
+                # replace old file with temporary
                 self.tasks.append(FileTask(current_file.filename, old_file=current_file.filename + u'.tmp',
-                                           flags=TaskFlags.RENAME_FILE | TaskFlags.DELETE_FILE))
+                                           flags=TaskFlags.RENAME_FILE))
             else:
                 self.tasks.append(FileTask(current_file.filename, flags=open_flags))
                 self.tasks.extend(chunk_tasks)
@@ -751,10 +817,13 @@ class DLManager(Process):
 
                 self.num_tasks_processed_since_last += 1
 
-                if res.flags & TaskFlags.CLOSE_FILE and self.resume_file and res.success:
-                    if res.filename.endswith('.tmp'):
-                        res.filename = res.filename[:-4]
+                if not res.success:
+                    self.failed_files.add(res.filename)
 
+                # a temporary file is not in the manifest and only counts once it was renamed
+                finished = (res.flags & TaskFlags.CLOSE_FILE and res.filename in self.hash_map
+                            or res.flags & TaskFlags.RENAME_FILE)
+                if finished and self.resume_file and res.filename not in self.failed_files:
                     file_hash = self.hash_map[res.filename]
                     # write last completed file to super simple resume file
                     with open(self.resume_file, 'a', encoding='utf-8') as rf:
@@ -844,6 +913,8 @@ class DLManager(Process):
             self.shared_memory.close()
             self.shared_memory.unlink()
             self.shared_memory = None
+            # not finished, whoever waits for this process has to know
+            exit(1)
 
     def run_real(self):
         self.shared_memory = SharedMemory(create=True, size=self.max_shared_memory)
@@ -1003,7 +1074,10 @@ class DLManager(Process):
                 self.log.warning(f'Thread did not terminate! {repr(t)}')
 
         # clean up resume file
-        if self.resume_file:
+        if self.failed_files:
+            self.log.error(f'{len(self.failed_files)} file(s) could not be written. '
+                           f'Run the same command again to download what is missing.')
+        elif self.resume_file:
             try:
                 os.remove(self.resume_file)
             except OSError as e:
@@ -1016,4 +1090,4 @@ class DLManager(Process):
 
         self.log.info('All done! Download manager quitting...')
         # finally, exit the process.
-        exit(0)
+        exit(1 if self.failed_files else 0)

@@ -1147,6 +1147,8 @@ class LegendaryCLI:
             dlm.start()
 
             dlm.join()
+            if dlm.exitcode:
+                raise RuntimeError(f'The downloader ended with exit code {dlm.exitcode}')
         except Exception as e:
             end_t = time.time()
             logger.info(f'Installation failed after {end_t - start_t:.02f} seconds.')
@@ -2501,6 +2503,8 @@ class LegendaryCLI:
                 dlm.logging_queue = self.logging_queue
                 dlm.start()
                 dlm.join()
+                if dlm.exitcode:
+                    raise RuntimeError(f'The downloader ended with exit code {dlm.exitcode}')
             except Exception as e:
                 logger.error(f'The following exception occurred while waiting for the downloader to finish: {e!r}. '
                              f'Try restarting the process, if it continues to fail please open an issue on GitHub.')
@@ -2673,6 +2677,8 @@ class LegendaryCLI:
                     dlm.logging_queue = self.logging_queue
                     dlm.start()
                     dlm.join()
+                    if dlm.exitcode:
+                        raise RuntimeError(f'The downloader ended with exit code {dlm.exitcode}')
                 except Exception as e:
                     logger.error(f'The following exception occurred while waiting for the downloader: {e!r}. '
                                  f'Try restarting the process, if it continues to fail please open an issue on GitHub.')

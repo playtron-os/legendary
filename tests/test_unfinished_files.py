@@ -15,10 +15,13 @@ from hashlib import sha1
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import QueueListener
 from multiprocessing import Pipe, Queue
+from multiprocessing.shared_memory import SharedMemory
 from threading import Thread
 
 from legendary.downloader.mp.manager import DLManager
+from legendary.downloader.mp.workers import FileWorker
 from legendary.models.chunk import Chunk
+from legendary.models.downloading import FileTask, WriterTask
 from legendary.models.manifest import ChunkInfo, ChunkPart, FileManifest, Manifest, CDL, FML, ManifestMeta, \
     CustomFields
 
@@ -50,6 +53,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class StoppedWriter(FileWorker):
+    """Gets Ctrl-C while it replaces a file"""
+
+    def run(self):
+        def stopped(rename):
+            def replace(*args):
+                if self.where == 'after':
+                    rename(*args)
+                raise KeyboardInterrupt
+            return replace
+
+        for name in ('remove', 'rename', 'replace'):
+            setattr(os, name, stopped(getattr(os, name)))
+        super().run()
 
 
 class UnfinishedFiles(unittest.TestCase):
@@ -125,7 +144,7 @@ class UnfinishedFiles(unittest.TestCase):
         with open(self.path(name), 'rb') as f:
             return f.read()
 
-    def download(self, answers=None, old_manifest=None):
+    def download(self, answers=None, old_manifest=None, exitcode=0):
         """Downloads, and interrupts that once the server stops answering. Returns the analysis and the requests"""
         self.server.requested.clear()
         self.server.answers = answers
@@ -133,6 +152,8 @@ class UnfinishedFiles(unittest.TestCase):
                             resume_file=self.resume_file, max_workers=2, update_interval=0.1,
                             max_shared_memory=64 * MIB)
         analysis = manager.run_analysis(self.manifest, old_manifest, read_files=True)
+        if not manager.tasks:
+            return analysis, set()
         manager.logging_queue = self.logging_queue
         manager.sign_pipe, _sign = Pipe()
         manager.ticket_pipe, _ticket = Pipe()
@@ -146,7 +167,7 @@ class UnfinishedFiles(unittest.TestCase):
             for pid in self.descendants(os.getpid()):
                 os.kill(pid, signal.SIGINT)
         manager.join(60)
-        self.assertIsNotNone(manager.exitcode)
+        self.assertEqual(manager.exitcode, exitcode if answers is None else 1)
         return analysis, set(self.server.requested)
 
     def descendants(self, pid):
@@ -203,6 +224,118 @@ class UnfinishedFiles(unittest.TestCase):
         self.assertEqual(self.read('a'), self.whole('a'))
         self.assertEqual(self.read('b'), self.whole('b'))
         self.assertEqual(len(requests), 3)
+
+    def test_kept_chunks_need_no_disk_space(self):
+        self.write(self.whole()[:15 * MIB])
+        manager = DLManager(self.game, '', False, dict(), None, max_shared_memory=64 * MIB)
+        self.assertEqual(manager.run_analysis(self.manifest).disk_space_delta, 5 * MIB)
+
+    def make_update(self, shared):
+        """An update of a from 2 to 4 MiB. Returns the old manifest"""
+        old = self.make_manifest({'a': [(0, 0, MIB), (1, 0, MIB)]})
+        self.manifest = self.make_manifest({'a': [(2, 0, MIB), (3, 0, MIB), (1 if shared else 5, 0, MIB), (4, 0, MIB)]})
+        return old
+
+    def test_update_without_the_old_file(self):
+        # versions that removed the old file before they renamed the new one could stop in between
+        for shared, kept in ((True, 4 * MIB), (True, 2 * MIB + 5), (True, 0), (False, 4 * MIB), (False, 2 * MIB + 5),
+                             (False, 5)):
+            with self.subTest(shared=shared, kept=kept):
+                old = self.make_update(shared)
+                if os.path.exists(self.path('a')):
+                    os.remove(self.path('a'))
+                self.write(self.whole('a')[:kept], 'a.tmp')
+                if shared:  # with and without a resume file
+                    self.note('a')
+
+                _, requests = self.download(old_manifest=old)
+
+                self.assertEqual(self.read('a'), self.whole('a'))
+                self.assertEqual(os.listdir(self.game), ['a'])
+                self.assertEqual(len(requests), max(1, 4 - kept // MIB))
+
+    def note(self, name):
+        fm = self.manifest.file_manifest_list.get_file_by_path(name)
+        with open(self.resume_file, 'w') as f:
+            f.write(f'{fm.sha_hash.hex()}:{name}\n')
+
+    def test_update_that_was_not_renamed_yet(self):
+        # noted as finished by an older version
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                old = self.make_update(shared)
+                self.write(self.data[0] + self.data[1], 'a')
+                self.write(self.whole('a'), 'a.tmp')
+                self.note('a')
+
+                self.download(old_manifest=old)
+
+                self.assertEqual(self.read('a'), self.whole('a'))
+                self.assertEqual(os.listdir(self.game), ['a'])
+
+    def test_update_that_was_renamed_but_not_noted(self):
+        # the shared chunk is somewhere else in the new version, so reading it from there would break the file
+        old = self.make_update(True)
+        self.write(self.whole('a'), 'a')
+
+        _, requests = self.download(old_manifest=old)
+
+        self.assertEqual(self.read('a'), self.whole('a'))
+        self.assertEqual(len(requests), 0)
+
+    def test_old_version_of_the_same_size_is_updated(self):
+        # the new version has the bytes of the old one in its first MiB, but as a chunk of its own
+        self.data[3] = self.data[0]
+        old = self.make_manifest({'a': [(0, 0, MIB), (1, 0, MIB), (2, 0, MIB)]})
+        self.manifest = self.make_manifest({'a': [(3, 0, MIB), (2, 0, MIB), (1, 0, MIB)]})
+        self.write(b''.join(self.data[:3]), 'a')
+
+        self.download(old_manifest=old)
+
+        self.assertEqual(self.read('a'), self.whole('a'))
+
+    def test_interrupted_rename_leaves_a_whole_file(self):
+        """Stops the real writer right where it replaces the file"""
+        old = self.make_update(True)
+        self.write(b'old', 'a')
+        manager = DLManager(self.game, '', False, dict(), None, max_shared_memory=64 * MIB)
+        manager.run_analysis(self.manifest, old)
+        rename = next(task for task in manager.tasks if isinstance(task, FileTask) and task.old_file)
+        for where in ('before', 'after'):
+            with self.subTest(where=where):
+                self.write(b'old', 'a')
+                self.write(b'new', 'a.tmp')
+                shm = SharedMemory(create=True, size=1)
+                self.addCleanup(shm.unlink)
+                self.addCleanup(shm.close)
+                tasks, results = Queue(), Queue()
+                tasks.put(WriterTask(**rename.__dict__))
+                writer = StoppedWriter(tasks, results, self.game, shm.name, logging_queue=self.logging_queue)
+                writer.where = where
+                writer.start()
+                writer.join(30)
+                self.assertEqual(self.read('a'), b'old' if where == 'before' else b'new')
+                self.assertEqual(os.path.exists(self.path('a.tmp')), where == 'before')
+
+    def test_failed_write_is_told_and_leaves_the_old_version(self):
+        old = self.make_update(True)
+        self.write(self.data[0] + self.data[1], 'a')
+        # b reads a chunk that a should have by then
+        self.manifest = self.make_manifest({'a': [(2, 0, MIB), (3, 0, MIB), (1, 0, MIB)], 'b': [(3, 0, MIB)]})
+        # a full disk, for whoever writes to this file
+        os.symlink('/dev/full', self.path('a.tmp'))
+
+        self.download(old_manifest=old, exitcode=1)
+
+        self.assertEqual(self.read('a'), self.data[0] + self.data[1])
+        noted = open(self.resume_file).read() if os.path.exists(self.resume_file) else ''
+        self.assertNotIn(':a\n', noted)
+        self.assertNotIn(':b\n', noted)
+
+        os.remove(self.path('a.tmp'))
+        self.download(old_manifest=old)
+        self.assertEqual(self.read('a'), self.whole('a'))
+        self.assertEqual(self.read('b'), self.whole('b'))
 
     def test_interrupted_update_keeps_its_chunks(self):
         old = self.make_manifest({'a': [(0, 0, MIB), (1, 0, MIB)]})

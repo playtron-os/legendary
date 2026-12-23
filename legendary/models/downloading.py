@@ -2,7 +2,7 @@
 
 import datetime
 from enum import Flag, auto
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .manifest import ManifestComparison
@@ -125,6 +125,19 @@ class UIUpdate:
     read_speed: float
     memory_usage: float
     current_filename: Optional[str] = None
+
+
+@dataclass
+class UnfinishedFile:
+    """
+    What an interrupted download left of a file
+    """
+    path: str
+    size: int
+    # Whether it is next to the old version and replaces that once it is finished
+    temporary: bool
+    # Indices of the chunk parts that match the manifest
+    good: set[int] = field(default_factory=set)
 
 
 @dataclass
