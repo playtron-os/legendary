@@ -1031,7 +1031,8 @@ class DLManager(Process):
                         _ = q.get_nowait()
                 except Empty:
                     q.close()
-                    q.join_thread()
+                    # more may still be on its way into the queue, and nobody reads it any more
+                    q.cancel_join_thread()
 
             # clean up connections
             pipes = [self.sign_pipe, self.ticket_pipe]

@@ -11,12 +11,14 @@ import tempfile
 import time
 import unittest
 
+from datetime import datetime, timedelta, timezone
 from hashlib import sha1
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import QueueListener
 from multiprocessing import Pipe, Queue
 from multiprocessing.shared_memory import SharedMemory
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from legendary import cli
@@ -201,6 +203,33 @@ class UnfinishedFiles(unittest.TestCase):
         self.assertEqual(analysis.num_files_unfinished, 1)
         # 11 whole chunks were there, the half one at the start can not be checked
         self.assertEqual(len(requests), 21 - 11)
+
+    def test_interrupted_download_ends_with_signed_urls_left(self):
+        manager = self.make_manager()
+        manager.use_signed_chunk_urls = True
+        manager.asset = SimpleNamespace(label_name='Live-Windows', catalog_item_id='', build_version='1',
+                                        app_name='game', namespace='')
+        manager.run_analysis(self.manifest)
+        manager.logging_queue = self.logging_queue
+        manager.ticket_pipe, ticket = Pipe()
+        manager.sign_pipe, sign = Pipe()
+        self.server.answers = 0
+        manager.start()
+        self.addCleanup(manager.kill)
+
+        ticket.recv()
+        ticket.send(dict(signedTicket='', expiresAt=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()))
+        _, paths = sign.recv()
+        # each about what a pipe holds
+        sign.send({path: f'{manager.base_url}/{path}?{"s" * 60000}' for path in paths})
+        deadline = time.time() + 30
+        while not self.server.requested and time.time() < deadline:
+            time.sleep(0.05)
+        for pid in self.descendants(os.getpid()):
+            os.kill(pid, signal.SIGINT)
+
+        manager.join(20)
+        self.assertEqual(manager.exitcode, 1)
 
     def test_only_chunks_with_the_right_hash_count(self):
         data = bytearray(self.whole()[:10 * MIB])
