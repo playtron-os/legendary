@@ -179,15 +179,16 @@ class LockedJSONData(FileLock):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        super().__exit__(exc_type, exc_val, exc_tb)
-
-        if self._data != self._initial_data:
-            if self._data is not None:
-                with open(self._file_path, 'w', encoding='utf-8') as f:
-                    json.dump(self._data, f, indent=2, sort_keys=True)
-            else:
-                if os.path.exists(self._file_path):
+        # Before the lock is free: a process that waits for it reads the file at once
+        try:
+            if self._data != self._initial_data:
+                if self._data is not None:
+                    with open(self._file_path, 'w', encoding='utf-8') as f:
+                        json.dump(self._data, f, indent=2, sort_keys=True)
+                elif os.path.exists(self._file_path):
                     os.remove(self._file_path)
+        finally:
+            super().__exit__(exc_type, exc_val, exc_tb)
 
     @property
     def data(self):
